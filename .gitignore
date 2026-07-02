@@ -1,0 +1,7 @@
+.env
+output/*.csv
+data/existing_contacts.csv
+data/maharera_manual.csv
+__pycache__/
+*.pyc
+.venv/
