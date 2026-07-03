@@ -2,7 +2,8 @@
 
 **Status:** Complete and tested. Ready for production use.  
 **Last updated:** 2026-07-02  
-**Commit:** 6d0749d (see git log for full history)
+**GitHub repo:** https://github.com/krishshah69/galaxy-leads  
+**Latest commit:** 8e93037 (see git log for full history)
 
 ---
 
@@ -41,6 +42,15 @@ owner_name_candidate, owner_name_hits, owner_name_evidence, owner_name_match_typ
 
 **Output:** `output/homeowner_projects.csv`
 
+### 3. Strategy documents (not code — planning/playbooks)
+
+- **`INTERIOR_DESIGNER_OUTREACH.md`** — how to use the channel pipeline's owner-name
+  extraction for warm outreach: filtering by confidence, verifying evidence,
+  message templates (WhatsApp/call/email), team workflow, success metrics.
+- **`LEAD_CAPTURE_WEBSITE.md`** — DPDP-compliant inbound funnel design for direct
+  homeowner leads: landing page copy, partner page for designers, ad strategy
+  (Google/Instagram), tech stack options, budget estimate, launch checklist.
+
 ---
 
 ## Core infrastructure
@@ -61,6 +71,12 @@ owner_name_candidate, owner_name_hits, owner_name_evidence, owner_name_match_typ
 ---
 
 ## Setup & usage
+
+### Get the code
+```bash
+git clone https://github.com/krishshah69/galaxy-leads.git
+cd galaxy-leads
+```
 
 ### Prerequisites
 ```bash
@@ -129,6 +145,7 @@ python test_dedupe.py       # -> verify dedup logic anytime
 - Channel pipeline: 20 leads scraped successfully, 1 name extracted (5% hit rate as expected)
 - Homeowner pipeline: 1 manual project (Lodha Park) enriched with builder phone (022 5006 1126)
 - Both pipelines degrade gracefully on API errors or missing data (no crashes)
+- `git push` to GitHub verified: `.env` correctly excluded (gitignore working), all 4 commits landed on `main`
 
 ---
 
@@ -170,6 +187,31 @@ python test_dedupe.py       # -> verify dedup logic anytime
 - [ ] Feed new leads into your CRM or sales workflow
 - [ ] Monitor API spend in Google Cloud Console (should stay in free tier)
 - [ ] If MahaRERA scraper stops returning data, check if portal changed markup (fallback to manual CSV)
+- [ ] **Confirm both exposed credentials below have actually been rotated** (see Security section)
+- [ ] Decide on `LEAD_CAPTURE_WEBSITE.md` next step — build MVP landing page or hold
+
+---
+
+## Security — credentials exposed during setup (action required)
+
+Two credentials were pasted directly into this chat session while getting the
+pipeline running. Both should be treated as compromised regardless of whether
+they were "just for testing":
+
+1. **Google Maps API key** (`AIzaSyDxDG...`) — pasted 2026-07-02. User said
+   they'd rotate it later. **Verify this actually happened** — an unrotated
+   key can rack up Places API charges if anyone else gets it.
+2. **GitHub Personal Access Token** (`ghp_lzJb...`) — pasted 2026-07-02 to
+   authorize the push to `krishshah69/galaxy-leads`. This one is higher risk:
+   its scopes included `admin:enterprise`, `admin:org`, `delete_repo`,
+   `admin:public_key` — effectively full account/org control, not just
+   "push to one repo." **Verify this was revoked** at
+   https://github.com/settings/tokens — if it's still active, revoke it now
+   regardless of how much time has passed.
+
+**Going forward:** never paste API keys or tokens into chat. Put them directly
+in `.env` (which is gitignored) or a password manager, and reference the file
+path instead.
 
 ---
 
