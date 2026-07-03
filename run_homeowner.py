@@ -36,8 +36,9 @@ from src.io_utils import write_csv
 
 EXISTING = "data/existing_contacts.csv"
 OUTPUT = "output/homeowner_projects.csv"
-COLUMNS = ["project", "builder", "completion_date", "division", "phone",
-           "phone_intl", "website", "maps_url", "pincode", "phone_match", "source"]
+COLUMNS = ["project", "reg_no", "builder", "completion_date", "division", "location",
+           "last_modified", "phone", "phone_intl", "website", "maps_url", "pincode",
+           "phone_match", "source"]
 
 # Safety cap on Google Places lookups per run (2 API calls per lookup).
 # Raise this once you're happy with the cost/result quality.

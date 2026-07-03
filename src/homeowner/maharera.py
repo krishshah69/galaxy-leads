@@ -1,25 +1,35 @@
 """
 Homeowner-signal source: MahaRERA registered projects in the Mumbai region.
 
-What this gives you (legally, public data):
-    - project name, promoter (builder) name & contact
-    - location + completion / proposed-completion date
-    - number of units
+What this gives you (legally, public data, confirmed working):
+    - MahaRERA registration number, project name, promoter (builder) name
+    - taluka/location, district, pincode, last-modified date
 
-Why it matters: a project whose completion date is in the next 6-12 months is a
-building full of *incoming new homeowners* — the exact moment interiors and
-automation get decided. It also hands you the builder as a direct B2B lead.
+What this does NOT give you: a phone number or a true completion date. Those
+only live on each project's detail page, which is gated behind a real CAPTCHA
+modal (confirmed by rendering it in a headless browser) — this module does
+not automate solving that, regardless of the data being public. See
+run_homeowner.py, which instead enriches phone numbers via Google Places.
 
-IMPORTANT — read this before running:
-  MahaRERA's public search (maharera.maharashtra.gov.in) is a JavaScript form
-  that changes periodically and sometimes shows a captcha. There is no stable
-  official JSON API. This module ships with a best-effort HTTP scraper, but if
-  the portal markup has shifted you have two robust fallbacks:
+How the live scraper actually works (verified against the real site 2026-07):
+  The search-results page at maharera.maharashtra.gov.in/projects-search-result
+  is plain server-rendered HTML (a Drupal Views listing) — no JS, no CAPTCHA,
+  no login needed to read it. BUT its exposed filters (project_district,
+  project_state, keys) don't apply when passed as plain GET parameters (the
+  district dropdown is populated by JS after selecting a state, and posting
+  the raw text label back returns "No Records Found"). Standard pagination
+  (?page=N) DOES work.
 
-    A) Managed scraper: point Bright Data / Apify at the search result pages
-       (set BRIGHTDATA_API_KEY in .env) — handles JS + captcha for you.
-    B) Manual export: MahaRERA lets you browse results; paste the rows you want
-       into data/maharera_manual.csv and the pipeline will pick them up.
+  So instead of filtering server-side, this scrapes the default (unfiltered,
+  all-Maharashtra) paginated listing and keeps only rows whose District field
+  matches MUMBAI_DIVISIONS. This is slower than a server-side filter would be
+  but it's real, verified, working data — not a guess at broken parameters.
+
+If MahaRERA changes this markup again, _parse_result_page() will start
+returning [] (it never crashes) — that's your signal to fall back to:
+    A) Managed scraper: point Bright Data / Apify at the same URL pattern
+       (set BRIGHTDATA_API_KEY in .env).
+    B) Manual export: paste rows into data/maharera_manual.csv.
 
 The individual *buyer* names (who actually bought which flat) are NOT here —
 that lives in property-registration data. See registration_notes() below.
@@ -28,26 +38,44 @@ that lives in property-registration data. See registration_notes() below.
 from __future__ import annotations
 
 import csv
+import html
 import os
+import re
 
 import requests
 
 SEARCH_RESULT_URL = "https://maharera.maharashtra.gov.in/projects-search-result"
 
-# Mumbai region divisions as MahaRERA labels them.
-MUMBAI_DIVISIONS = ["Mumbai City", "Mumbai Suburban", "Thane"]
+# MahaRERA's own "District" field values for the Mumbai Metropolitan Region.
+MUMBAI_DIVISIONS = ["Mumbai City", "Mumbai Suburban", "Thane", "Palghar", "Raigad"]
+
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+# One page = 10 projects. Crawling stops early once MAX_MATCHES Mumbai-region
+# projects are found, or MAX_PAGES is hit — whichever comes first.
+#
+# IMPORTANT — this portal is genuinely slow, not just occasionally: every page
+# observed took 60-65+ seconds to respond, even on a fresh request with no
+# prior traffic (verified across pages 0, 2, 3, 5). This is normal for this
+# site, not a sign something's broken. At ~65s/page, MAX_PAGES=15 already
+# takes ~15 minutes for one run. Raise it for a deeper sweep (48,777 total
+# projects statewide as of 2026-07; Mumbai-region rows appeared at roughly
+# 1-in-4 in testing) but budget the wall-clock time accordingly.
+MAX_PAGES = 15
+MAX_MATCHES = 300
 
 
-def collect(manual_csv: str = "data/maharera_manual.csv", verbose: bool = True) -> list[dict]:
-    """Return builder/project candidate records.
+def collect(manual_csv: str = "data/maharera_manual.csv", verbose: bool = True,
+            max_pages: int = MAX_PAGES, max_matches: int = MAX_MATCHES) -> list[dict]:
+    """Return builder/project candidate records for the Mumbai region.
 
-    Tries the live portal first; always merges in any manual CSV export so you
-    can top up with rows you copied by hand. Never raises on network failure —
-    it degrades to whatever the manual CSV holds.
+    Crawls the live portal's paginated listing first; always merges in any
+    manual CSV export so you can top up with rows you copied by hand. Never
+    raises on network failure — degrades to whatever the manual CSV holds.
     """
     records: list[dict] = []
 
-    live = _try_live_search(verbose=verbose)
+    live = _crawl_live_listing(max_pages=max_pages, max_matches=max_matches, verbose=verbose)
     records.extend(live)
 
     manual = _load_manual(manual_csv)
@@ -57,57 +85,112 @@ def collect(manual_csv: str = "data/maharera_manual.csv", verbose: bool = True) 
     return records
 
 
-def _try_live_search(verbose: bool) -> list[dict]:
-    """Best-effort hit against the public search. Returns [] if the shape changed."""
-    out: list[dict] = []
-    for division in MUMBAI_DIVISIONS:
-        try:
-            resp = requests.get(
-                SEARCH_RESULT_URL,
-                params={"division": division, "project_status": "Ongoing"},
-                headers={"User-Agent": "Mozilla/5.0 (GalaxyLeads research bot)"},
-                timeout=30,
-            )
-            if resp.status_code != 200:
+def _crawl_live_listing(max_pages: int, max_matches: int, verbose: bool) -> list[dict]:
+    """Page through the default (unfiltered) listing, keeping Mumbai-region rows."""
+    matched: list[dict] = []
+    seen_reg_nos: set[str] = set()
+    target_districts = {d.lower() for d in MUMBAI_DIVISIONS}
+    consecutive_failures = 0
+
+    for page in range(max_pages):
+        if len(matched) >= max_matches:
+            if verbose:
+                print(f"    MahaRERA: hit max_matches ({max_matches}) at page {page}, stopping")
+            break
+
+        # The portal is consistently slow (60-65s+ per page is normal here,
+        # confirmed across multiple fresh pages — not a rate-limit signal).
+        # Retry a few times with a longer timeout before giving up on this
+        # one page — but don't let one bad page kill the whole crawl; only
+        # abort after several pages in a row fail outright.
+        page_html = None
+        for attempt, timeout in enumerate((75, 90, 100)):
+            try:
+                resp = requests.get(
+                    SEARCH_RESULT_URL,
+                    params={"page": page},
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    page_html = resp.text
+                    break
                 if verbose:
-                    print(f"    MahaRERA {division}: HTTP {resp.status_code} (use manual/Bright Data fallback)")
+                    print(f"    MahaRERA page {page}: HTTP {resp.status_code} (attempt {attempt + 1})")
+            except requests.RequestException as exc:
+                if verbose:
+                    print(f"    MahaRERA page {page}: {exc} (attempt {attempt + 1})")
+
+        if page_html is None:
+            consecutive_failures += 1
+            if verbose:
+                print(f"    MahaRERA page {page}: gave up after retries, skipping")
+            if consecutive_failures >= 5:
+                if verbose:
+                    print(f"    MahaRERA: {consecutive_failures} pages failed in a row — stopping crawl")
+                break
+            continue
+        consecutive_failures = 0
+
+        rows = _parse_result_page(page_html)
+        if not rows:
+            if verbose:
+                print(f"    MahaRERA page {page}: 0 rows parsed (markup may have changed) — stopping crawl")
+            break
+
+        for row in rows:
+            if row["district"].lower() not in target_districts:
                 continue
-            parsed = _parse_result_html(resp.text, division)
-            if verbose:
-                print(f"    MahaRERA {division}: parsed {len(parsed)} rows")
-            out.extend(parsed)
-        except requests.RequestException as exc:
-            if verbose:
-                print(f"    MahaRERA {division}: network error ({exc}) — skipping")
-    return out
+            if row["reg_no"] in seen_reg_nos:
+                continue
+            seen_reg_nos.add(row["reg_no"])
+            matched.append(row)
+
+        if verbose and page % 10 == 0:
+            print(f"    MahaRERA page {page}: {len(matched)} Mumbai-region matches so far")
+
+    return matched
 
 
-def _parse_result_html(html: str, division: str) -> list[dict]:
-    """Extract project rows from the search-result HTML.
+def _parse_result_page(page_html: str) -> list[dict]:
+    """Extract project rows from one search-result page.
 
-    Kept intentionally lightweight (regex, no bs4 hard dependency). If MahaRERA
-    changes its markup this returns [] rather than crashing — that's the signal
-    to switch to the manual CSV or a managed scraper.
+    Verified against the real markup (2026-07): each project is a
+    <div class="row shadow p-3 mb-5 bg-body rounded"> block. Anchoring on the
+    "# P<regno>" marker (unique per project) avoids needing to balance nested
+    divs — we just slice from one anchor to the next.
     """
-    import re
-
     rows: list[dict] = []
-    # Project cards on the results page expose a data attribute per project.
-    # This pattern targets the common "project-card" block; adjust if needed.
-    blocks = re.findall(r'<div class="[^"]*project[^"]*card[^"]*">(.*?)</div>\s*</div>', html, re.S | re.I)
-    for b in blocks:
-        name = _first(re.findall(r'project[-_ ]?name[^>]*>([^<]+)<', b, re.I))
-        promoter = _first(re.findall(r'promoter[^>]*>([^<]+)<', b, re.I))
-        completion = _first(re.findall(r'(\d{2}[/-]\d{2}[/-]\d{4})', b))
+    anchors = list(re.finditer(r'<p class="p-0">\s*#\s*(P\d+)\s*</p>', page_html))
+    for i, m in enumerate(anchors):
+        start = m.start()
+        end = anchors[i + 1].start() if i + 1 < len(anchors) else len(page_html)
+        block = page_html[start:end]
+
+        name = _first(re.findall(r'<h4 class="title4"><strong>([^<]+)</strong>', block))
+        builder = _first(re.findall(r'<p class="darkBlue bold\s*">([^<]+)</p>', block))
+        location = _first(re.findall(
+            r'<em class="fa-solid fa-location-dot"></em>\s*([^<]+?)\s*</a>', block))
+        pincode = _first(re.findall(r'Pincode</div>\s*<p>([^<]*)</p>', block))
+        district = _first(re.findall(r'District</div>\s*<p>([^<]*)</p>', block))
+        last_modified = _first(re.findall(r'Last Modified</div>\s*<p>([^<]*)</p>', block))
+
         if not name:
             continue
         rows.append({
-            "project": name.strip(),
-            "builder": (promoter or "").strip(),
-            "completion_date": completion,
-            "division": division,
+            "reg_no": m.group(1),
+            "project": html.unescape(name).strip(),
+            "builder": html.unescape(builder).strip(),
+            "location": html.unescape(location).strip(),
+            "district": html.unescape(district).strip(),
+            "pincode": pincode.strip(),
+            "last_modified": last_modified.strip(),
+            # Not available from the listing (only on the CAPTCHA-gated detail
+            # page) — left blank rather than guessed. run_homeowner.py fills
+            # `phone` in separately via Google Places.
+            "completion_date": "",
+            "division": district.strip(),
             "phone": "",
-            "pincode": _first(re.findall(r'\b(\d{6})\b', b)),
             "source": "maharera_live",
         })
     return rows
