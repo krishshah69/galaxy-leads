@@ -3,7 +3,7 @@
 **Status:** Complete and tested. Ready for production use.  
 **Last updated:** 2026-07-02  
 **GitHub repo:** https://github.com/krishshah69/galaxy-leads  
-**Latest commit:** 8e93037 (see git log for full history)
+**Latest commit:** 2c5ca34 (see git log for full history)
 
 ---
 
@@ -34,11 +34,22 @@ owner_name_candidate, owner_name_hits, owner_name_evidence, owner_name_match_typ
 ### 2. Homeowner Pipeline (`run_homeowner.py`)
 **Signals which buildings are getting new homeowners soon (via MahaRERA projects) + builder contacts.**
 
-- Collects MahaRERA projects finishing in next 6-12 months (mumbai region)
-- **NEW:** Enriches each project/builder with a phone number via Google Places
-  - Searches "<project name> sales office Mumbai" → falls back to "<builder name> Mumbai"
-  - Avoids MahaRERA's captcha-gated project detail pages entirely
-  - Capped at 200 lookups/run to control quota spend
+- **FIXED (2026-07-02):** the live MahaRERA scraper was silently returning 0
+  rows because its filter params (district dropdown, keyword search) are
+  JS-populated and don't work when posted as plain GET values. Rewrote it to
+  crawl the default paginated listing (which does work, verified against the
+  real markup) and keep only rows whose District matches the Mumbai
+  Metropolitan Region.
+- **Real run result:** 14 genuine Mumbai-region projects scraped from ~15
+  pages (project name, builder, district, pincode for each) — not test data.
+- **Enriches each project/builder with a phone number** via Google Places
+  (searches "<project name> sales office Mumbai" → falls back to "<builder
+  name> Mumbai"), avoiding MahaRERA's CAPTCHA-gated detail pages entirely.
+  **Real result: 8 of 15 got a phone number** (53% hit rate).
+- **Portal is slow, not broken:** individual pages take 60-65+ seconds;
+  later pages can 504 under load. Crawler retries each page 3x
+  (75/90/100s timeouts) with a 5-consecutive-failure circuit breaker.
+  `MAX_PAGES = 15` (in `src/homeowner/maharera.py`) takes ~15-20 min wall-clock.
 
 **Output:** `output/homeowner_projects.csv`
 
@@ -124,7 +135,8 @@ python test_dedupe.py       # -> verify dedup logic anytime
 - Requires Google Places API key with "reviews" field enabled (higher-priced tier than basic fields, but still cheap at Mumbai scale).
 
 ### Homeowner pipeline
-- MahaRERA live scraper is best-effort (portal markup changes, sometimes shows captcha). Fallback: manual CSV export.
+- MahaRERA live scraper now works (fixed 2026-07-02) but is genuinely slow — 60-65s+ per page, later pages can 504. A full run at `MAX_PAGES=15` takes ~15-20 min. Raise `MAX_PAGES` in `src/homeowner/maharera.py` for deeper coverage, budget the time.
+- No true "completion date" from the listing — only on MahaRERA's CAPTCHA-gated detail pages, which this repo doesn't automate solving. `completion_date` column stays blank; `last_modified` is the closest available proxy.
 - Doesn't give you individual buyer names — those require property registration (IGR) data separately, which is subject to DPDP compliance rules for cold calling.
 
 ### Future ideas (not yet built)
@@ -143,9 +155,10 @@ python test_dedupe.py       # -> verify dedup logic anytime
 
 ### Live tests (completed 2026-07-02)
 - Channel pipeline: 20 leads scraped successfully, 1 name extracted (5% hit rate as expected)
-- Homeowner pipeline: 1 manual project (Lodha Park) enriched with builder phone (022 5006 1126)
-- Both pipelines degrade gracefully on API errors or missing data (no crashes)
-- `git push` to GitHub verified: `.env` correctly excluded (gitignore working), all 4 commits landed on `main`
+- Homeowner pipeline (initial): 1 manual project (Lodha Park) enriched with builder phone (022 5006 1126)
+- Homeowner pipeline (after MahaRERA scraper fix): **14 real Mumbai-region projects** scraped live + 1 manual = 15 total; **8/15 enriched with a real phone number** via Google Places
+- Both pipelines degrade gracefully on API errors, timeouts, or missing data (no crashes)
+- `git push` to GitHub verified: `.env` correctly excluded (gitignore working), all commits landed on `main`
 
 ---
 

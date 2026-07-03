@@ -139,13 +139,37 @@ live in Maharashtra property-registration (sale-deed) data:
 - Phone numbers are **not** in registration data — enrich separately, and get
   consent before contacting individuals (DPDP).
 
-If the MahaRERA live scraper returns nothing (the portal markup changes and can
-show a captcha), use either:
-- **Manual export:** paste rows into `data/maharera_manual.csv` (columns:
-  `project,builder,completion_date,division,phone,pincode`) — the pipeline merges
-  them in automatically; or
-- **Managed scraper:** point Bright Data / Apify at the search-result pages
-  (set `BRIGHTDATA_API_KEY` in `.env`).
+### How the live MahaRERA scraper actually works (fixed & verified 2026-07)
+
+The search-results page's own filters (district dropdown, keyword search)
+silently fail when queried directly — MahaRERA's district list is populated by
+JS after picking a state, so posting the raw text label back returns "No
+Records Found." Standard pagination (`?page=N`) does work, though, so
+`src/homeowner/maharera.py` instead crawls the default (unfiltered,
+all-Maharashtra) listing and keeps only rows whose District matches the Mumbai
+Metropolitan Region — real server-rendered HTML, no CAPTCHA, no JS needed for
+the listing itself (only individual project *detail* pages are CAPTCHA-gated,
+see below).
+
+**Real numbers from a verified run:** 14 genuine Mumbai-region projects
+scraped in ~15 pages (builder name, district, pincode for each), 8 of 15 then
+got a real phone number via the Google Places enrichment below.
+
+**Heads up — this portal is slow, not broken:** individual pages routinely
+take 60-65+ seconds to respond, and later pages can return HTTP 504 under
+load (observed after ~page 10 in testing). The crawler retries each page up
+to 3 times (75/90/100s timeouts) before skipping it, and gives up only after
+5 consecutive full failures — so a slow government server doesn't kill the
+whole run, but expect `MAX_PAGES = 15` (in `maharera.py`) to take roughly
+15-20 minutes wall-clock. Raise `MAX_PAGES` for a deeper sweep, but budget the
+time accordingly.
+
+If you still want to top up with hand-picked rows, use the manual fallback:
+paste rows into `data/maharera_manual.csv` (columns:
+`project,builder,completion_date,division,phone,pincode`) — the pipeline
+merges them in automatically. A managed scraper (Bright Data / Apify) is also
+an option via `BRIGHTDATA_API_KEY` in `.env`, though it's no longer required
+for basic project/builder data now that the live scraper works.
 
 ---
 
